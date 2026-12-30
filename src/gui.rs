@@ -1564,10 +1564,13 @@ impl LatchbookApp {
     }
 
     fn maybe_idle_lock(&mut self, ctx: &egui::Context) {
+        self.maybe_idle_lock_at(ctx, boot_time());
+    }
+
+    fn maybe_idle_lock_at(&mut self, ctx: &egui::Context, now: Duration) {
         if self.screen != Screen::Editor || self.busy.is_some() || self.close_after_save {
             return;
         }
-        let now = boot_time();
         let idle_elapsed = now.saturating_sub(self.last_activity_boot);
         let focused = ctx.input(|input| window_is_focused_for_lock(&input.raw));
         if focused {
@@ -3376,12 +3379,11 @@ mod tests {
         app.content = LockedText::new("unsaved draft".to_owned());
         app.dirty = true;
         app.rollback_warning = Some("version warning".to_owned());
-        app.last_activity_boot =
-            boot_time().saturating_sub(IDLE_LOCK_TIMEOUT + Duration::from_secs(1));
+        app.last_activity_boot = Duration::ZERO;
 
         let ctx = egui::Context::default();
         ctx.begin_pass(Default::default());
-        app.maybe_idle_lock(&ctx);
+        app.maybe_idle_lock_at(&ctx, IDLE_LOCK_TIMEOUT + Duration::from_secs(1));
         let mut output = ctx.end_pass();
         output.textures_delta.clear();
 
