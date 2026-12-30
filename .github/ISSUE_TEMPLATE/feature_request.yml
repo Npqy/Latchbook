@@ -1,5 +1,5 @@
 name: 功能建议
-description: 建议符合 CipherKeep 边界的新功能或改进
+description: 建议符合 Latchbook 边界的新功能或改进
 title: "[Feature]: "
 body:
   - type: markdown

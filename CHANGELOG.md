@@ -1,6 +1,27 @@
 # 更新日志
 
-本文件记录 CipherKeep 的重要用户可见变更和安全修复。版本遵循语义化版本规范。
+本文件记录 Latchbook 的重要用户可见变更和安全修复。版本遵循语义化版本规范。
+
+## [0.3.2] - 2026-12-30
+
+- 将项目版本更新为 `0.3.2`
+- 项目更名为 Latchbook，并同步更新程序名、包名、桌面入口和安装资源
+- 新密码本使用 `$HOME/.latchbook/book.pmb` 与 `book.version`
+- 移除旧通用目录和旧命名兼容路径
+- 搜索完成后可按 `Enter` 跳转到下一处匹配，按 `Shift+Enter` 反向跳转
+- 移除 PMB1 v1 密码本和旧版 CKV1 版本记录兼容代码，当前只接受 PMB1 v2/CKV2
+- 明确剪贴板完全交由用户和操作系统管理，不再自动清理或管理剪贴板
+- 修复恢复草稿可能覆盖其他窗口新版本、版本告警下自动锁定失效以及退出信号清除唯一恢复副本的问题
+- 保存前检查当前版本，版本记录更新与密码本读取使用同一保存锁
+- 保留交换回滚后的目录同步警告，修正敏感内存解锁长度和搜索框重新锁定
+- 首次创建目录时同步其父目录，并收紧密码本文件和目录权限校验
+- 发布候选内容在移除旧版本前再次校验，避免仅依据 inode 判断
+- 限制正文撤销快照总内存，并在后台任务交出结果前主动释放敏感副本
+- 将主密码强度策略下沉到密码本创建接口，所有创建入口统一执行
+- 版本确认改为后台任务，保存锁等待支持协作式取消
+- 旧密文改用流式指纹比较，解锁不再复制完整明文，ASCII 搜索不再创建整份小写副本
+- 锁定或丢弃搜索任务时等待后台线程释放敏感缓冲区
+- CI 固定 Rust 与 Actions 版本，拆分构建和来源证明权限
 
 ## [0.2.1] - 2026-12-13
 
@@ -22,12 +43,12 @@
 - 为解锁、创建和保存任务增加协作式取消，超时后等待敏感对象释放再解除阻塞
 - 增加主密码、搜索词和正文的输入字节上限
 - 拒绝常见弱口令、重复模式和明显的顺序或低熵主密码
-- 增加 `.cipherkeep.version` 本地回滚检测记录和明确的用户确认流程
+- 增加本地回滚检测记录和明确的用户确认流程
 - 增加 hardened Release 配置、CycloneDX SBOM、构建来源证明和固定版本安全工具
 
 ## [0.1.2] - 2026-12-12
 
-- 将密码本固定保存到 `$HOME/.password/.cipherkeep.pmb`
+- 将密码本固定保存到用户主目录中的私密目录
 - 移除自定义路径、文件浏览器、切换文件和最近路径配置
 - 收紧密码本文件和父目录的所有者、权限及符号链接检查
 - 使用不跟随符号链接的路径打开方式，并拒绝路径祖先中的符号链接
@@ -49,8 +70,9 @@
 - 实现受限剪贴板子进程和定时条件清理
 - 增加 MIT 许可证、安全策略、长期支持说明和项目文档
 
-[0.2.1]: https://github.com/Npqy/cipherkeep/releases/tag/v0.2.1
-[0.1.4]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.4
-[0.1.3]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.3
-[0.1.2]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.2
-[0.1.0]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.0
+[0.3.2]: https://github.com/Npqy/latchbook/releases/tag/v0.3.2
+[0.2.1]: https://github.com/Npqy/latchbook/releases/tag/v0.2.1
+[0.1.4]: https://github.com/Npqy/latchbook/releases/tag/v0.1.4
+[0.1.3]: https://github.com/Npqy/latchbook/releases/tag/v0.1.3
+[0.1.2]: https://github.com/Npqy/latchbook/releases/tag/v0.1.2
+[0.1.0]: https://github.com/Npqy/latchbook/releases/tag/v0.1.0

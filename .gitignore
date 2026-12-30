@@ -1,6 +1,7 @@
 # Rust build output
 /target/
 **/*.rs.bk
+/Release/
 
 # Local password books and temporary files
 *.pmb

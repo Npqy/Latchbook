@@ -9,7 +9,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAGIC: &[u8; 4] = b"PMB1";
 const VERSION: u8 = 2;
-const LEGACY_VERSION: u8 = 1;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
@@ -121,14 +120,12 @@ fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<(DerivedKey, boo
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0_u8; KEY_LEN]);
     let mut memory = Zeroizing::new(vec![Block::default(); argon2.params().block_count()]);
+    #[cfg(unix)]
+    let memory_bytes = memory.len().saturating_mul(size_of::<Block>());
     // SAFETY: the vector allocation remains live and stable for the call.
     #[cfg(unix)]
-    let memory_locked = unsafe {
-        libc::mlock(
-            memory.as_ptr().cast::<libc::c_void>(),
-            memory.len().saturating_mul(size_of::<Block>()),
-        ) == 0
-    };
+    let memory_locked =
+        unsafe { libc::mlock(memory.as_ptr().cast::<libc::c_void>(), memory_bytes) == 0 };
     let result = argon2
         .hash_password_into_with_memory(password, salt, &mut *key, memory.as_mut_slice())
         .map_err(|_| anyhow!(AUTH_FAILURE));
@@ -137,10 +134,7 @@ fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<(DerivedKey, boo
     if memory_locked {
         // SAFETY: the same live allocation is unlocked once after zeroization.
         unsafe {
-            libc::munlock(
-                memory.as_ptr().cast::<libc::c_void>(),
-                memory.len().saturating_mul(size_of::<Block>()),
-            );
+            libc::munlock(memory.as_ptr().cast::<libc::c_void>(), memory_bytes);
         }
     }
     result?;
@@ -169,22 +163,6 @@ pub fn encrypt_new(plaintext: &[u8], password: &[u8]) -> Result<(Vec<u8>, Sessio
     let session = SessionKey::new(key, salt, memory_locked);
     let encrypted = session.encrypt(plaintext)?;
     Ok((encrypted, session))
-}
-
-#[cfg(test)]
-pub(crate) fn encrypt_legacy_for_test(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>> {
-    let mut salt = [0_u8; SALT_LEN];
-    let mut nonce = [0_u8; NONCE_LEN];
-    fill_random(&mut salt)?;
-    fill_random(&mut nonce)?;
-    let (key, _memory_locked) = derive_key(password, &salt)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())?;
-    let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
-        .map_err(|_| anyhow!("legacy encryption failed"))?;
-    let mut output = build_metadata(LEGACY_VERSION, &salt, &nonce);
-    output.extend_from_slice(&ciphertext);
-    Ok(output)
 }
 
 /// One-shot encryption helper.
@@ -220,7 +198,7 @@ pub fn decrypt_with_session(
         return Err(anyhow!(AUTH_FAILURE));
     }
     let version = *data.get(MAGIC.len()).ok_or_else(|| anyhow!(AUTH_FAILURE))?;
-    if version != VERSION && version != LEGACY_VERSION {
+    if version != VERSION {
         return Err(anyhow!(AUTH_FAILURE));
     }
 
@@ -245,18 +223,15 @@ pub fn decrypt_with_session(
     let cipher = XChaCha20Poly1305::new_from_slice(session.key.as_slice())
         .map_err(|_| anyhow!(AUTH_FAILURE))?;
     let ciphertext = &data[ciphertext_start..];
-    let plaintext = if version == VERSION {
-        cipher.decrypt(
+    let plaintext = cipher
+        .decrypt(
             XNonce::from_slice(&nonce),
             Payload {
                 msg: ciphertext,
                 aad: &data[..ciphertext_start],
             },
         )
-    } else {
-        cipher.decrypt(XNonce::from_slice(&nonce), ciphertext)
-    }
-    .map_err(|_| anyhow!(AUTH_FAILURE))?;
+        .map_err(|_| anyhow!(AUTH_FAILURE))?;
 
     Ok((Zeroizing::new(plaintext), session))
 }
@@ -271,8 +246,31 @@ pub fn decrypt(data: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
 
-    fn encrypt_legacy(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>> {
-        encrypt_legacy_for_test(plaintext, password)
+    fn encrypt_with_material(
+        plaintext: &[u8],
+        password: &[u8],
+        salt: &[u8; SALT_LEN],
+        nonce: &[u8; NONCE_LEN],
+    ) -> Result<Vec<u8>> {
+        let (key, _memory_locked) = derive_key(password, salt)?;
+        let metadata = build_metadata(VERSION, salt, nonce);
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())?;
+        let ciphertext = cipher
+            .encrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &metadata,
+                },
+            )
+            .map_err(|_| anyhow!("encryption failed"))?;
+        let mut output = metadata;
+        output.extend_from_slice(&ciphertext);
+        Ok(output)
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     #[test]
@@ -294,11 +292,19 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_legacy_v1_files() {
-        let encrypted = encrypt_legacy(b"legacy", b"password-123").unwrap();
-        assert_eq!(encrypted[4], LEGACY_VERSION);
-        let decrypted = decrypt(&encrypted, b"password-123").unwrap();
-        assert_eq!(decrypted.as_slice(), b"legacy");
+    fn matches_the_fixed_pmb1_v2_test_vector() {
+        let encrypted = encrypt_with_material(
+            b"fixed vector\n",
+            b"correct horse battery staple",
+            &[0_u8; SALT_LEN],
+            &[0_u8; NONCE_LEN],
+        )
+        .unwrap();
+
+        assert_eq!(
+            hex(&encrypted),
+            "504d42310200000100030000000400000000000000000000000000000000000000000000000000000000000000000000000000000000000000b27517ee2af47ac801ed25fc1643499df85fb7103b548ca5a99570b2c4"
+        );
     }
 
     #[test]
@@ -351,10 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_v2_ciphertext_relabelled_as_v1() {
+    fn rejects_unsupported_format_versions() {
         let encrypted = encrypt(b"authenticated header", b"password-123").unwrap();
         let mut downgraded = encrypted;
-        downgraded[MAGIC.len()] = LEGACY_VERSION;
+        downgraded[MAGIC.len()] = 1;
 
         assert_eq!(
             decrypt(&downgraded, b"password-123")

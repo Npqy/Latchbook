@@ -21,15 +21,19 @@ permissions:
 jobs:
   audit:
     name: RustSec advisory audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pin
+        with:
+          toolchain: 1.99.0
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.23.0 --locked
 
       - name: Audit dependencies
         run: cargo audit

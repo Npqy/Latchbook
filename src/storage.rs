@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
+use blake2::{Blake2s256, Digest};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     ffi::OsString,
@@ -116,7 +117,12 @@ fn lock_path(destination: &Path) -> Result<PathBuf> {
     Ok(destination.with_file_name(lock_name))
 }
 
-fn acquire_destination_lock(parent: &Path, destination: &Path) -> Result<DestinationLock> {
+fn acquire_destination_lock_cancellable(
+    parent: &Path,
+    destination: &Path,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<DestinationLock> {
+    bail_if_cancelled(is_cancelled)?;
     let path = lock_path(destination)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -135,16 +141,18 @@ fn acquire_destination_lock(parent: &Path, destination: &Path) -> Result<Destina
     }
     #[cfg(unix)]
     {
+        bail_if_cancelled(is_cancelled)?;
         let effective_uid = unsafe { libc::geteuid() };
         if metadata.uid() != effective_uid {
             bail!("保存锁文件不属于当前用户: {}", path.display());
         }
-        if metadata.mode() & 0o077 != 0 {
+        if metadata.mode() & 0o7777 != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("无法收紧密码本锁文件权限: {}", path.display()))?;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            bail_if_cancelled(is_cancelled)?;
             // SAFETY: `file` owns a valid descriptor for the duration of the lock.
             let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if result == 0 {
@@ -174,6 +182,25 @@ fn acquire_destination_lock(parent: &Path, destination: &Path) -> Result<Destina
     Ok(DestinationLock { file: Some(file) })
 }
 
+/// Holds the same per-password-book lock used by file replacement.
+///
+/// The guard is intentionally opaque; callers only need its lifetime to
+/// serialize a read/validate/update transaction with other writers.
+pub struct VaultLock {
+    _lock: DestinationLock,
+}
+
+pub fn acquire_vault_lock_cancellable(
+    path: &Path,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<VaultLock> {
+    let parent = parent_directory(path)?;
+    let destination = destination_in(&parent, path)?;
+    Ok(VaultLock {
+        _lock: acquire_destination_lock_cancellable(&parent, &destination, is_cancelled)?,
+    })
+}
+
 fn destination_in(parent: &Path, path: &Path) -> Result<PathBuf> {
     let name = path
         .file_name()
@@ -194,14 +221,45 @@ fn create_private_directories(path: &Path) -> Result<()> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
+    let mut created = false;
     match builder.create(path) {
-        Ok(()) => {}
+        Ok(()) => created = true,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Err(error).with_context(|| format!("无法创建目录: {}", path.display()))
         }
     }
-    verify_directory_without_symlinks(path)
+    #[cfg(unix)]
+    if created {
+        let directory = open_no_symlinks(path, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        directory
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("无法收紧密码本目录权限: {}", path.display()))?;
+    }
+    verify_directory_without_symlinks(path)?;
+    if created {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Err(error) = sync_directory(parent).with_context(|| {
+            format!(
+                "目录已创建，但无法同步其父目录以确认持久化: {}",
+                path.display()
+            )
+        }) {
+            let _ = fs::remove_dir(path);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn bail_if_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if is_cancelled() {
+        bail!("操作已取消");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -255,14 +313,14 @@ fn secure_directory(path: &Path, allow_tighten: bool) -> Result<PathBuf> {
     if metadata.uid() != effective_uid {
         bail!("密码本目录不属于当前用户: {}", path.display());
     }
-    if metadata.mode() & 0o077 != 0 {
+    if metadata.mode() & 0o7777 != 0o700 {
         if allow_tighten {
             directory
                 .set_permissions(fs::Permissions::from_mode(0o700))
                 .with_context(|| format!("无法收紧密码本目录权限: {}", path.display()))?;
             metadata = directory.metadata()?;
         }
-        if metadata.mode() & 0o077 != 0 {
+        if metadata.mode() & 0o7777 != 0o700 {
             bail!(
                 "密码本目录必须仅属主可访问（建议 chmod 700）: {}",
                 path.display()
@@ -335,7 +393,7 @@ pub fn open_private_vault_file(path: &Path, maximum_bytes: u64) -> Result<File> 
     let directory = open_no_symlinks(parent, libc::O_RDONLY | libc::O_DIRECTORY)?;
     let directory_metadata = directory.metadata()?;
     let effective_uid = unsafe { libc::geteuid() };
-    if directory_metadata.uid() != effective_uid || directory_metadata.mode() & 0o077 != 0 {
+    if directory_metadata.uid() != effective_uid || directory_metadata.mode() & 0o7777 != 0o700 {
         bail!("密码本父目录必须属于当前用户且仅属主可访问（建议 0700）");
     }
 
@@ -344,7 +402,7 @@ pub fn open_private_vault_file(path: &Path, maximum_bytes: u64) -> Result<File> 
     if !metadata.is_file() {
         bail!("密码本路径必须是普通文件");
     }
-    if metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
+    if metadata.uid() != effective_uid || metadata.mode() & 0o7777 != 0o600 {
         bail!("密码本文件必须属于当前用户且仅属主可读写（0600）");
     }
     if metadata.len() > maximum_bytes {
@@ -381,14 +439,88 @@ fn open_regular_limited(path: &Path, maximum_bytes: u64) -> Result<File> {
     open_private_vault_file(path, maximum_bytes)
 }
 
-fn read_open_regular(file: File, maximum_bytes: u64) -> Result<Vec<u8>> {
-    let metadata = file.metadata()?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(maximum_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > maximum_bytes {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentFingerprint {
+    pub length: u64,
+    pub digest: [u8; 32],
+}
+
+impl ContentFingerprint {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            length: bytes.len() as u64,
+            digest: Blake2s256::digest(bytes).into(),
+        }
+    }
+}
+
+fn read_file_fingerprint(mut file: File, maximum_bytes: u64) -> Result<ContentFingerprint> {
+    if file.metadata()?.len() > maximum_bytes {
         bail!("读取文件超过大小限制");
     }
-    Ok(bytes)
+
+    let mut hasher = Blake2s256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut length = 0_u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        length = length
+            .checked_add(count as u64)
+            .ok_or_else(|| anyhow!("读取文件长度溢出"))?;
+        if length > maximum_bytes {
+            bail!("读取文件超过大小限制");
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(ContentFingerprint {
+        length,
+        digest: hasher.finalize().into(),
+    })
+}
+
+fn file_matches_bytes(mut file: File, expected: &[u8]) -> Result<bool> {
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut remaining = expected;
+    while !remaining.is_empty() {
+        let length = remaining.len().min(buffer.len());
+        match file.read_exact(&mut buffer[..length]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        if buffer[..length] != remaining[..length] {
+            return Ok(false);
+        }
+        remaining = &remaining[length..];
+    }
+
+    loop {
+        match file.read(&mut buffer[..1]) {
+            Ok(0) => return Ok(true),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn verify_published_contents(path: &Path, expected_file: &File, expected: &[u8]) -> Result<()> {
+    verify_path_matches_file(path, expected_file)?;
+    let maximum_bytes = (expected.len() as u64).saturating_add(1);
+    let file = open_regular_limited(path, maximum_bytes)?;
+    if !file_matches_bytes(file, expected)? {
+        bail!("已发布文件的内容在保存过程中发生了变化");
+    }
+    Ok(())
 }
 
 struct PreparedTemporary {
@@ -570,12 +702,24 @@ pub struct ReplaceOutcome {
     pub warning: Option<String>,
 }
 
+#[cfg(test)]
 pub fn atomic_create(path: &Path, bytes: &[u8]) -> Result<CreateOutcome> {
+    atomic_create_cancellable(path, bytes, &|| false)
+}
+
+pub fn atomic_create_cancellable(
+    path: &Path,
+    bytes: &[u8],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<CreateOutcome> {
+    bail_if_cancelled(is_cancelled)?;
     let parent = parent_directory(path)?;
     let destination = destination_in(&parent, path)?;
-    let _lock = acquire_destination_lock(&parent, &destination)?;
+    let _lock = acquire_destination_lock_cancellable(&parent, &destination, is_cancelled)?;
+    bail_if_cancelled(is_cancelled)?;
     let temporary = write_private_temporary(&destination, bytes)?;
     verify_path_matches_file(&temporary.path, &temporary.file)?;
+    bail_if_cancelled(is_cancelled)?;
     publish_new_file(&temporary.path, &destination)?;
     match sync_directory(&parent) {
         Ok(()) => Ok(CreateOutcome { warning: None }),
@@ -591,6 +735,7 @@ pub fn atomic_create(path: &Path, bytes: &[u8]) -> Result<CreateOutcome> {
 ///
 /// Linux uses an atomic `RENAME_EXCHANGE` with rollback. Filesystems that do
 /// not support exchange fail closed rather than using a racy compare-then-rename.
+#[cfg(test)]
 pub fn atomic_replace_if<F>(
     path: &Path,
     bytes: &[u8],
@@ -598,13 +743,42 @@ pub fn atomic_replace_if<F>(
     matches_expected: F,
 ) -> Result<ReplaceOutcome>
 where
-    F: FnOnce(&[u8]) -> bool,
+    F: FnOnce(&ContentFingerprint) -> bool,
 {
+    atomic_replace_if_cancellable(path, bytes, maximum_old_bytes, matches_expected, &|| false)
+}
+
+pub fn atomic_replace_if_cancellable<F>(
+    path: &Path,
+    bytes: &[u8],
+    maximum_old_bytes: u64,
+    matches_expected: F,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<ReplaceOutcome>
+where
+    F: FnOnce(&ContentFingerprint) -> bool,
+{
+    bail_if_cancelled(is_cancelled)?;
     let parent = parent_directory(path)?;
     let destination = destination_in(&parent, path)?;
-    let _lock = acquire_destination_lock(&parent, &destination)?;
+    let _lock = acquire_destination_lock_cancellable(&parent, &destination, is_cancelled)?;
+    bail_if_cancelled(is_cancelled)?;
     let mut temporary = write_private_temporary(&destination, bytes)?;
     verify_path_matches_file(&temporary.path, &temporary.file)?;
+
+    // Check the destination before publishing the candidate. This keeps a
+    // known version conflict from ever appearing at the formal path, while
+    // the post-exchange check below still detects an external change in the
+    // small interval between validation and exchange.
+    let current_reader = open_regular_limited(&destination, maximum_old_bytes)?;
+    let current_fingerprint = read_file_fingerprint(current_reader, maximum_old_bytes)?;
+    if !matches_expected(&current_fingerprint) {
+        return Ok(ReplaceOutcome {
+            replaced: false,
+            warning: None,
+        });
+    }
+    bail_if_cancelled(is_cancelled)?;
 
     #[cfg(target_os = "linux")]
     match rename_exchange(&temporary.path, &destination) {
@@ -676,7 +850,7 @@ where
                     }
                 }
             }
-            let old_ciphertext = match read_open_regular(old_reader, maximum_old_bytes) {
+            let old_fingerprint = match read_file_fingerprint(old_reader, maximum_old_bytes) {
                 Ok(old) => old,
                 Err(error) => match rollback_exchange_if_ours(&temporary, &destination, &parent) {
                     RollbackOutcome::RolledBack { warning } => {
@@ -706,7 +880,7 @@ where
                     }
                 },
             };
-            if matches_expected(&old_ciphertext) {
+            if old_fingerprint == current_fingerprint {
                 if let Err(error) = sync_directory(&parent) {
                     match rollback_exchange_if_ours(&temporary, &destination, &parent) {
                         RollbackOutcome::RolledBack { warning } => {
@@ -736,10 +910,11 @@ where
                         }
                     }
                 }
-                if let Err(error) = verify_path_matches_file(&destination, &temporary.file) {
+                if let Err(error) = verify_published_contents(&destination, &temporary.file, bytes)
+                {
                     let recovery_path = temporary.keep();
                     return Err(anyhow!(
-                        "密码本在保存过程中被外部修改（{error}）；旧版本保留在 {}",
+                        "密码本在保存过程中内容或路径被外部修改（{error}）；旧版本保留在 {}",
                         recovery_path.display()
                     ));
                 }
@@ -825,7 +1000,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let unique = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "cipherkeep-test-{}-{unique}-{label}",
+                "latchbook-test-{}-{unique}-{label}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();
@@ -909,6 +1084,33 @@ mod tests {
         assert!(!file.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rejects_files_with_permissions_other_than_0600() {
+        let directory = TestDirectory::new("inexact-file-mode");
+        let file = directory.0.join("passwords.enc");
+        atomic_create(&file, b"ciphertext").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = open_private_vault_file(&file, 1024).unwrap_err();
+
+        assert!(error.to_string().contains("0600"));
+    }
+
+    #[test]
+    fn newly_created_directories_sync_their_parent_entries() {
+        let directory = TestDirectory::new("directory-durability");
+        let private = directory.0.join("private");
+        let file = private.join("passwords.enc");
+
+        fail_directory_sync_after(0);
+        let error = atomic_create(&file, b"ciphertext").unwrap_err();
+
+        assert!(format!("{error:#}").contains("无法同步其父目录"));
+        assert!(!private.exists());
+        assert!(!file.exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn replacement_rejects_fifo_without_blocking() {
@@ -933,6 +1135,7 @@ mod tests {
         let path = directory.0.join("passwords.enc");
         atomic_create(&path, b"old").unwrap();
 
+        let expected = ContentFingerprint::from_bytes(b"old");
         let barrier = Arc::new(Barrier::new(3));
         let handles = [b"new-a".as_slice(), b"new-b".as_slice()]
             .into_iter()
@@ -941,7 +1144,7 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    atomic_replace_if(&path, replacement, 1024, |old| old == b"old")
+                    atomic_replace_if(&path, replacement, 1024, |old| *old == expected)
                         .unwrap()
                         .replaced
                 })
@@ -961,19 +1164,79 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cancelled_lock_wait_returns_without_modifying_the_vault() {
+        let directory = TestDirectory::new("cancelled-lock");
+        let path = directory.0.join("passwords.enc");
+        atomic_create(&path, b"old").unwrap();
+        let parent = parent_directory(&path).unwrap();
+        let destination = destination_in(&parent, &path).unwrap();
+        let _held_lock =
+            acquire_destination_lock_cancellable(&parent, &destination, &|| false).unwrap();
+
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let started = Instant::now();
+        let error = atomic_replace_if_cancellable(&path, b"new", 1024, |_| true, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 3
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("取消"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn known_conflicts_are_rejected_before_candidate_publication() {
+        let directory = TestDirectory::new("precheck-conflict");
+        let path = directory.0.join("passwords.enc");
+        atomic_create(&path, b"old").unwrap();
+
+        let expected = ContentFingerprint::from_bytes(b"old");
+        let callback_saw_old = std::cell::Cell::new(false);
+        let outcome = atomic_replace_if(&path, b"candidate", 1024, |current| {
+            callback_saw_old.set(*current == expected);
+            false
+        })
+        .unwrap();
+
+        assert!(!outcome.replaced);
+        assert!(callback_saw_old.get());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn published_candidate_contents_are_rechecked() {
+        let directory = TestDirectory::new("published-content-check");
+        let path = directory.0.join("passwords.enc");
+        let temporary = write_private_temporary(&path, b"expected").unwrap();
+
+        verify_published_contents(&temporary.path, &temporary.file, b"expected").unwrap();
+        fs::write(&temporary.path, b"changed").unwrap();
+        assert!(verify_published_contents(&temporary.path, &temporary.file, b"expected").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn rollback_directory_sync_failure_is_reported() {
         let directory = TestDirectory::new("rollback-sync-warning");
         let path = directory.0.join("passwords.enc");
         atomic_create(&path, b"old").unwrap();
 
         fail_directory_sync_after(0);
-        let outcome = atomic_replace_if(&path, b"new", 1024, |_| false).unwrap();
+        let external_path = path.clone();
+        let outcome = atomic_replace_if(&path, b"new", 1024, |_| {
+            fs::write(&external_path, b"external").unwrap();
+            true
+        })
+        .unwrap();
 
         assert!(!outcome.replaced);
         assert!(outcome
             .warning
             .as_deref()
             .is_some_and(|warning| warning.contains("回滚后的目录同步失败")));
-        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(&path).unwrap(), b"external");
     }
 }

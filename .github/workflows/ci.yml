@@ -14,21 +14,29 @@ env:
 jobs:
   format:
     name: Format
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pin
+        with:
+          toolchain: 1.99.0
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
   test:
     name: Test and lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux build dependencies
         run: |
@@ -44,8 +52,10 @@ jobs:
             libxkbcommon-dev \
             libxrandr-dev
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pin
+        with:
+          toolchain: 1.99.0
+          components: clippy,rustfmt
 
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings

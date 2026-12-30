@@ -1,6 +1,6 @@
 # 参与贡献
 
-感谢参与 CipherKeep。提交改动前，请先确认它符合 README 中的项目边界；涉及较大设计变更时，建议先创建 Issue 说明动机、兼容性和失败路径。
+感谢参与 Latchbook。提交改动前，请先确认它符合 README 中的项目边界；涉及较大设计变更时，建议先创建 Issue 说明动机、兼容性和失败路径。
 
 安全漏洞不要创建公开 Issue。请按照 [SECURITY.md](SECURITY.md) 通过 GitHub 私密漏洞报告功能提交。
 
@@ -9,12 +9,12 @@
 项目需要 Linux、稳定版 Rust 工具链，以及 Wayland/X11 和 OpenGL/EGL 开发库。具体依赖名称因发行版而异，编译错误通常会提示缺少的软件包。
 
 ```bash
-git clone https://github.com/Npqy/cipherkeep.git
-cd cipherkeep
+git clone https://github.com/Npqy/latchbook.git
+cd latchbook
 cargo build
 ```
 
-`rust-toolchain.toml` 会安装 `rustfmt` 和 `clippy`。首次构建需要访问 crates.io 下载依赖；CipherKeep 运行时本身不依赖网络。
+`rust-toolchain.toml` 会安装 `rustfmt` 和 `clippy`。首次构建需要访问 crates.io 下载依赖；Latchbook 运行时本身不依赖网络。
 
 ## 提交前检查
 
@@ -36,7 +36,7 @@ cargo audit
 
 ## 测试要求
 
-- 加密、文件格式、路径处理、权限、原子写入或剪贴板行为的改动必须包含成功路径和失败路径测试。
+- 加密、文件格式、路径处理、权限、原子写入或自动锁定行为的改动必须包含成功路径和失败路径测试。
 - 修复 Bug 时应增加能够复现原问题的回归测试。
 - 测试必须使用专门生成的密码本和测试主密码，不得使用真实凭据。
 - 涉及平台行为时，请注明实际测试的发行版、桌面环境和文件系统。

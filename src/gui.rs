@@ -22,20 +22,21 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const MIN_MASTER_PASSWORD_CHARS: usize = 12;
-const MAX_MASTER_PASSWORD_BYTES: usize = 1024;
+const MIN_MASTER_PASSWORD_CHARS: usize = vault::MIN_MASTER_PASSWORD_CHARS;
+const MAX_MASTER_PASSWORD_BYTES: usize = vault::MAX_MASTER_PASSWORD_BYTES;
 const MAX_EDITOR_CONTENT_BYTES: usize =
     vault::MAX_PASSWORD_BOOK_BYTES as usize - crypto::CIPHERTEXT_OVERHEAD;
 const MAX_SEARCH_BYTES: usize = 4096;
 const CONTENT_UNDO_DEPTH: usize = 4;
+const MAX_CONTENT_UNDO_BYTES: usize = MAX_EDITOR_CONTENT_BYTES;
 const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const FOCUS_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
-const PASSWORD_FIELD_ID: &str = "cipherkeep_master_password_field";
-const CONFIRMATION_FIELD_ID: &str = "cipherkeep_master_password_confirmation";
-const CONTENT_EDITOR_ID: &str = "cipherkeep_password_book_editor";
-const SEARCH_FIELD_ID: &str = "cipherkeep_search_field";
+const PASSWORD_FIELD_ID: &str = "latchbook_master_password_field";
+const CONFIRMATION_FIELD_ID: &str = "latchbook_master_password_confirmation";
+const CONTENT_EDITOR_ID: &str = "latchbook_password_book_editor";
+const SEARCH_FIELD_ID: &str = "latchbook_search_field";
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(52, 199, 170);
 const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(29, 130, 112);
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(14, 17, 23);
@@ -380,6 +381,11 @@ enum JobMessage {
         error: String,
         content: Option<LockedText>,
     },
+    VersionAcknowledged {
+        path: PathBuf,
+        file_version: FileVersion,
+        result: Result<vault::VersionRecordUpdate, String>,
+    },
 }
 
 struct BackgroundJob {
@@ -392,22 +398,56 @@ struct BackgroundJob {
     timed_out: bool,
 }
 
-struct SearchCountResult {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchCharRange {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchTarget {
+    range: SearchCharRange,
+    ordinal: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchDirection {
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy)]
+struct SearchJumpRequest {
+    cursor_char: usize,
+    direction: SearchDirection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchOutcome {
+    count: usize,
+    target: Option<SearchTarget>,
+}
+
+struct SearchResult {
     revision: u64,
     fingerprint: [u8; 32],
-    count: Option<usize>,
+    outcome: Option<SearchOutcome>,
 }
 
 struct SearchJob {
-    receiver: Receiver<SearchCountResult>,
+    receiver: Receiver<SearchResult>,
     revision: u64,
     fingerprint: [u8; 32],
     cancel: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for SearchJob {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -422,9 +462,10 @@ enum JobKind {
     Unlock,
     Create,
     Save,
+    AcknowledgeVersion,
 }
 
-pub struct CipherKeepApp {
+pub struct LatchbookApp {
     ui_ctx: egui::Context,
     screen: Screen,
     path: Option<PathBuf>,
@@ -436,6 +477,9 @@ pub struct CipherKeepApp {
     content_undo: Vec<LockedText>,
     content_redo: Vec<LockedText>,
     recovery_content: Option<LockedText>,
+    recovery_path: Option<PathBuf>,
+    recovery_base_version: Option<FileVersion>,
+    recovery_conflict: bool,
     recovery_discard_confirm: bool,
     dirty: bool,
     content_revision: u64,
@@ -443,6 +487,8 @@ pub struct CipherKeepApp {
     search_cache: Option<(u64, [u8; 32], usize)>,
     search_snapshot: Option<(u64, Arc<LockedBytes>)>,
     search_job: Option<SearchJob>,
+    search_jump_job: Option<SearchJob>,
+    pending_search_target: Option<SearchTarget>,
     search_debounce_since: Option<Instant>,
     show_passwords: bool,
     status: Option<StatusMessage>,
@@ -460,7 +506,7 @@ pub struct CipherKeepApp {
     unlock_blocked_until: Option<Instant>,
 }
 
-impl CipherKeepApp {
+impl LatchbookApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         configure_egui(&cc.egui_ctx);
         reset_text_edit_state(&cc.egui_ctx, PASSWORD_FIELD_ID, 0);
@@ -490,6 +536,9 @@ impl CipherKeepApp {
             content_undo: Vec::new(),
             content_redo: Vec::new(),
             recovery_content: None,
+            recovery_path: None,
+            recovery_base_version: None,
+            recovery_conflict: false,
             recovery_discard_confirm: false,
             dirty: false,
             content_revision: 0,
@@ -497,6 +546,8 @@ impl CipherKeepApp {
             search_cache: None,
             search_snapshot: None,
             search_job: None,
+            search_jump_job: None,
+            pending_search_target: None,
             search_debounce_since: None,
             show_passwords: false,
             status,
@@ -537,7 +588,7 @@ impl CipherKeepApp {
                         job.timed_out = true;
                     }
                     self.status = Some(StatusMessage::info(
-                        "后台操作超时，正在安全终止；敏感对象释放前不会解除阻塞",
+                        "后台操作超时，已请求取消；当前文件操作返回后会解除阻塞",
                     ));
                     ctx.request_repaint_after(Duration::from_millis(40));
                     return;
@@ -574,9 +625,23 @@ impl CipherKeepApp {
                 }
                 let recovered = self.recovery_content.take();
                 let using_recovery = recovered.is_some();
+                let recovery_matches_current = recovered.is_some()
+                    && self.recovery_path.as_ref() == Some(&path)
+                    && self.recovery_base_version.as_ref() == Some(&file_version);
                 self.recovery_discard_confirm = false;
                 self.clear_content_history();
                 self.content = recovered.unwrap_or_else(|| LockedText::from_zeroizing(content));
+                if using_recovery && recovery_matches_current {
+                    self.recovery_path = None;
+                    self.recovery_base_version = None;
+                    self.recovery_conflict = false;
+                } else if using_recovery {
+                    self.recovery_conflict = true;
+                } else {
+                    self.recovery_path = None;
+                    self.recovery_base_version = None;
+                    self.recovery_conflict = false;
+                }
                 reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, 0);
                 let memory_locked = session_key.memory_locked();
                 self.session_key = Some(Arc::new(session_key));
@@ -584,14 +649,24 @@ impl CipherKeepApp {
                 self.dirty = using_recovery;
                 self.content_revision = u64::from(using_recovery);
                 self.screen = Screen::Editor;
-                self.rollback_warning = rollback_warning;
+                self.rollback_warning = if self.recovery_conflict {
+                    merge_warnings(
+                        rollback_warning,
+                        Some(
+                            "自动恢复的草稿基于密码本旧版本，当前磁盘版本未被覆盖；请先明确处理版本冲突"
+                                .to_owned(),
+                        ),
+                    )
+                } else {
+                    rollback_warning
+                };
                 self.last_activity_boot = boot_time();
                 self.unlock_failures = 0;
                 self.unlock_blocked_until = None;
                 self.clear_password_fields();
-                self.status = Some(if self.rollback_warning.is_some() && using_recovery {
+                self.status = Some(if self.recovery_conflict {
                     StatusMessage::error(
-                        "已恢复自动锁定前未能保存的修改，但检测到版本异常，请先确认当前版本",
+                        "已恢复自动锁定前未能保存的修改，但它基于旧版本；请先明确处理版本冲突",
                     )
                 } else if self.rollback_warning.is_some() {
                     StatusMessage::error("密码本已解锁，但检测到版本异常，请确认当前版本")
@@ -618,6 +693,9 @@ impl CipherKeepApp {
                 }
                 self.clear_content_history();
                 self.content = LockedText::new(String::new());
+                self.recovery_path = None;
+                self.recovery_base_version = None;
+                self.recovery_conflict = false;
                 self.recovery_discard_confirm = false;
                 reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, 0);
                 let memory_locked = session_key.memory_locked();
@@ -755,6 +833,27 @@ impl CipherKeepApp {
                     self.failed_action = after_save;
                 }
             }
+            JobMessage::VersionAcknowledged {
+                path,
+                file_version,
+                result,
+            } => {
+                if self.path.as_ref() != Some(&path)
+                    || self.file_version.as_ref() != Some(&file_version)
+                {
+                    self.status = Some(StatusMessage::error(
+                        "版本确认结果对应的密码本状态已变化，已忽略",
+                    ));
+                    return;
+                }
+                match result {
+                    Ok(update) => self.finish_version_acknowledgement(update),
+                    Err(error) => {
+                        self.status =
+                            Some(StatusMessage::error(format!("无法更新版本记录: {error}")));
+                    }
+                }
+            }
         }
     }
 
@@ -766,6 +865,66 @@ impl CipherKeepApp {
         self.show_passwords = false;
         reset_text_edit_state(&self.ui_ctx, PASSWORD_FIELD_ID, 0);
         reset_text_edit_state(&self.ui_ctx, CONFIRMATION_FIELD_ID, 0);
+    }
+
+    fn acknowledge_version(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let (Some(path), Some(file_version)) = (&self.path, &self.file_version) else {
+            self.status = Some(StatusMessage::error("当前密码本版本信息不可用"));
+            return;
+        };
+        let job_path = path.clone();
+        let job_file_version = file_version.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = vault::acknowledge_current_version_cancellable(
+                &job_path,
+                &job_file_version,
+                &|| job_cancel.load(Ordering::Acquire),
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(JobMessage::VersionAcknowledged {
+                path: job_path,
+                file_version: job_file_version,
+                result,
+            });
+        });
+        self.busy = Some(BackgroundJob {
+            receiver,
+            label: "正在确认密码本版本",
+            after_save: None,
+            kind: JobKind::AcknowledgeVersion,
+            started_at: Instant::now(),
+            cancel,
+            timed_out: false,
+        });
+        self.status = None;
+    }
+
+    fn finish_version_acknowledgement(&mut self, update: vault::VersionRecordUpdate) {
+        self.rollback_warning = None;
+        if self.recovery_conflict {
+            // Accepting the current disk version is an explicit conflict
+            // decision. The draft remains dirty and future saves are based on
+            // the accepted disk version.
+            self.recovery_path = None;
+            self.recovery_base_version = None;
+            self.recovery_conflict = false;
+        }
+        self.status = Some(if let Some(warning) = update.warning {
+            StatusMessage::error(format!(
+                "已接受当前密码本版本，但版本记录持久化状态不确定: {warning}"
+            ))
+        } else {
+            StatusMessage::info(format!(
+                "已接受当前密码本版本，本地版本代数更新为 {}",
+                update.generation
+            ))
+        });
     }
 
     fn current_target(&self) -> Result<(PathBuf, PathKind), String> {
@@ -821,14 +980,20 @@ impl CipherKeepApp {
                     JobMessage::Cancelled { content: None }
                 }
                 Ok((content, session_key, file_version)) => {
-                    let rollback_warning =
-                        vault::rollback_status(&job_path, &file_version).warning();
-                    JobMessage::Unlocked {
-                        content,
-                        session_key,
-                        file_version,
-                        rollback_warning,
-                        path: job_path,
+                    let rollback_status =
+                        vault::rollback_status_cancellable(&job_path, &file_version, &|| {
+                            job_cancel.load(Ordering::Acquire)
+                        });
+                    if job_cancel.load(Ordering::Acquire) {
+                        JobMessage::Cancelled { content: None }
+                    } else {
+                        JobMessage::Unlocked {
+                            content,
+                            session_key,
+                            file_version,
+                            rollback_warning: rollback_status.warning(),
+                            path: job_path,
+                        }
                     }
                 }
                 Err(_) if job_cancel.load(Ordering::Acquire) => {
@@ -839,6 +1004,7 @@ impl CipherKeepApp {
                     content: None,
                 },
             };
+            drop(job_password);
             let _ = sender.send(message);
         });
 
@@ -856,6 +1022,12 @@ impl CipherKeepApp {
     }
 
     fn create(&mut self) {
+        if self.recovery_content.is_some() {
+            self.status = Some(StatusMessage::error(
+                "请先解锁恢复未保存内容，或明确放弃恢复内容后再创建密码本",
+            ));
+            return;
+        }
         let result = self.current_target();
         let (path, kind) = match result {
             Ok(value) => value,
@@ -880,7 +1052,7 @@ impl CipherKeepApp {
             self.status = Some(StatusMessage::error("主密码不能超过 1024 字节"));
             return;
         }
-        if let Err(message) = validate_master_password(password_text) {
+        if let Err(message) = vault::validate_master_password(password_text) {
             self.status = Some(StatusMessage::error(message));
             return;
         }
@@ -904,10 +1076,13 @@ impl CipherKeepApp {
             ) {
                 Ok((session_key, file_version, storage_warning)) => JobMessage::Created {
                     session_key,
-                    marker_warning: version_record_warning(vault::record_current_version(
-                        &job_path,
-                        &file_version,
-                    )),
+                    marker_warning: version_record_warning(
+                        vault::record_current_version_cancellable(
+                            &job_path,
+                            &file_version,
+                            &|| job_cancel.load(Ordering::Acquire),
+                        ),
+                    ),
                     file_version,
                     path: job_path,
                     storage_warning,
@@ -920,6 +1095,7 @@ impl CipherKeepApp {
                     content: None,
                 },
             };
+            drop(job_password);
             let _ = sender.send(message);
         });
 
@@ -939,6 +1115,12 @@ impl CipherKeepApp {
     fn save(&mut self, after_save: Option<PendingAction>) {
         if self.rollback_warning.is_some() {
             self.status = Some(StatusMessage::error("请先确认当前密码本版本，再保存修改"));
+            return;
+        }
+        if self.recovery_conflict {
+            self.status = Some(StatusMessage::error(
+                "恢复草稿基于旧版本，不能自动覆盖当前密码本；请先明确接受当前版本或放弃恢复草稿",
+            ));
             return;
         }
         if self.busy.is_some() {
@@ -968,10 +1150,13 @@ impl CipherKeepApp {
                 || job_cancel.load(Ordering::Acquire),
             ) {
                 Ok((file_version, storage_warning)) => JobMessage::Saved {
-                    marker_warning: version_record_warning(vault::record_current_version(
-                        &job_path,
-                        &file_version,
-                    )),
+                    marker_warning: version_record_warning(
+                        vault::record_current_version_cancellable(
+                            &job_path,
+                            &file_version,
+                            &|| job_cancel.load(Ordering::Acquire),
+                        ),
+                    ),
                     file_version,
                     path: job_path,
                     revision,
@@ -986,6 +1171,7 @@ impl CipherKeepApp {
                     content: Some(content),
                 },
             };
+            drop(job_session_key);
             let _ = sender.send(message);
         });
 
@@ -1003,7 +1189,11 @@ impl CipherKeepApp {
     }
 
     fn request_action(&mut self, action: PendingAction) {
-        if self.busy.is_some() || self.close_failure_dialog || self.rollback_warning.is_some() {
+        if self.busy.is_some()
+            || self.close_failure_dialog
+            || self.rollback_warning.is_some()
+            || self.recovery_conflict
+        {
             return;
         }
         if self.dirty {
@@ -1027,11 +1217,21 @@ impl CipherKeepApp {
 
     fn lock_preserving_recovery(&mut self, message: impl Into<String>) {
         let recovery = std::mem::replace(&mut self.content, LockedText::new(String::new()));
+        let recovery_path = self.recovery_path.clone().or_else(|| self.path.clone());
+        let recovery_base_version = self
+            .recovery_base_version
+            .clone()
+            .or_else(|| self.file_version.clone());
         self.lock_current();
         if let Some(mut previous) = self.recovery_content.take() {
             previous.wipe();
         }
         self.recovery_content = Some(recovery);
+        self.recovery_path = recovery_path;
+        self.recovery_base_version = recovery_base_version;
+        if self.recovery_path.is_none() || self.recovery_base_version.is_none() {
+            self.recovery_conflict = true;
+        }
         self.status = Some(StatusMessage::error(message));
     }
 
@@ -1040,18 +1240,11 @@ impl CipherKeepApp {
         clear_locked_history(&mut self.content_redo);
     }
 
-    fn record_content_undo(&mut self) {
-        push_bounded_history(
-            &mut self.content_undo,
-            LockedText::new(self.content.to_string()),
-        );
-        clear_locked_history(&mut self.content_redo);
-    }
-
     fn handle_content_history_shortcuts(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Editor
             || self.busy.is_some()
             || self.rollback_warning.is_some()
+            || self.recovery_conflict
             || self.pending_action.is_some()
             || self.failed_action.is_some()
             || self.close_failure_dialog
@@ -1105,6 +1298,8 @@ impl CipherKeepApp {
         self.search_cache = None;
         self.search_snapshot = None;
         self.search_job = None;
+        self.search_jump_job = None;
+        self.pending_search_target = None;
         self.search_debounce_since = None;
         reset_text_edit_state(&self.ui_ctx, SEARCH_FIELD_ID, 0);
         self.clear_password_fields();
@@ -1116,38 +1311,11 @@ impl CipherKeepApp {
         self.status = Some(StatusMessage::info("密码本已锁定"));
     }
 
-    fn insert_template(&mut self) {
-        const TEMPLATE: &str = "网站: \n账号: \n密码: \n备注: \n";
-        let prefix_newlines =
-            usize::from(!self.content.is_empty() && !self.content.ends_with('\n'))
-                + usize::from(!self.content.is_empty() && !self.content.ends_with("\n\n"));
-        if self
-            .content
-            .len()
-            .saturating_add(prefix_newlines)
-            .saturating_add(TEMPLATE.len())
-            > MAX_EDITOR_CONTENT_BYTES
-        {
-            self.status = Some(StatusMessage::error("密码本内容已达大小上限，无法插入模板"));
-            return;
-        }
-        self.record_content_undo();
-        if !self.content.is_empty() && !self.content.ends_with('\n') {
-            self.content.push('\n');
-        }
-        if !self.content.is_empty() && !self.content.ends_with("\n\n") {
-            self.content.push('\n');
-        }
-        self.content.push_str(TEMPLATE);
-        self.content_revision = self.content_revision.wrapping_add(1);
-        self.dirty = true;
-        self.invalidate_search_content();
-        self.status = Some(StatusMessage::info("已插入密码条目模板"));
-    }
-
     fn invalidate_search_query(&mut self) {
         self.search_cache = None;
         self.search_job = None;
+        self.search_jump_job = None;
+        self.pending_search_target = None;
         self.search_debounce_since = Some(Instant::now());
     }
 
@@ -1155,12 +1323,15 @@ impl CipherKeepApp {
         self.search_cache = None;
         self.search_snapshot = None;
         self.search_job = None;
+        self.search_jump_job = None;
+        self.pending_search_target = None;
         self.search_debounce_since = Some(Instant::now());
     }
 
     fn search_match_count(&mut self, ctx: &egui::Context) -> Option<usize> {
         if self.search.is_empty() {
             self.search_job = None;
+            self.pending_search_target = None;
             return Some(0);
         }
         let query_fingerprint: [u8; 32] = Blake2s256::digest(self.search.as_bytes()).into();
@@ -1185,7 +1356,8 @@ impl CipherKeepApp {
                 match job.receiver.try_recv() {
                     Ok(result) => {
                         self.search_job = None;
-                        if let Some(count) = result.count {
+                        if let Some(outcome) = result.outcome {
+                            let count = outcome.count;
                             self.search_cache = Some((result.revision, result.fingerprint, count));
                             return Some(count);
                         }
@@ -1217,17 +1389,22 @@ impl CipherKeepApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let snapshot_text = std::str::from_utf8(snapshot.as_ref().as_ref()).unwrap_or_default();
-            let query_text = std::str::from_utf8(query.as_ref()).unwrap_or_default();
-            let count = count_matches_cancellable(snapshot_text, query_text, || {
-                worker_cancel.load(Ordering::Acquire)
-            });
+        let handle = thread::spawn(move || {
+            let outcome = {
+                let snapshot_text =
+                    std::str::from_utf8(snapshot.as_ref().as_ref()).unwrap_or_default();
+                let query_text = std::str::from_utf8(query.as_ref()).unwrap_or_default();
+                search_text_cancellable(snapshot_text, query_text, None, || {
+                    worker_cancel.load(Ordering::Acquire)
+                })
+            };
+            drop(query);
+            drop(snapshot);
             if !worker_cancel.load(Ordering::Acquire) {
-                let _ = sender.send(SearchCountResult {
+                let _ = sender.send(SearchResult {
                     revision,
                     fingerprint: query_fingerprint,
-                    count,
+                    outcome,
                 });
             }
         });
@@ -1236,13 +1413,127 @@ impl CipherKeepApp {
             revision,
             fingerprint: query_fingerprint,
             cancel,
+            handle: Some(handle),
         });
         ctx.request_repaint_after(Duration::from_millis(40));
         None
     }
 
+    fn editor_search_cursor(&self, ctx: &egui::Context, direction: SearchDirection) -> usize {
+        let Some(state) = egui::TextEdit::load_state(ctx, egui::Id::unique(CONTENT_EDITOR_ID))
+        else {
+            return 0;
+        };
+        let Some(range) = state.cursor.char_range() else {
+            return 0;
+        };
+        let [start, end] = range.sorted_cursors();
+        match direction {
+            SearchDirection::Forward => end.index.0,
+            SearchDirection::Backward => start.index.0,
+        }
+    }
+
+    fn request_search_jump(&mut self, ctx: &egui::Context, direction: SearchDirection) {
+        if self.search.is_empty() {
+            return;
+        }
+        let revision = self.content_revision;
+        let query_fingerprint: [u8; 32] = Blake2s256::digest(self.search.as_bytes()).into();
+        let snapshot = match &self.search_snapshot {
+            Some((snapshot_revision, snapshot)) if *snapshot_revision == revision => {
+                snapshot.clone()
+            }
+            _ => {
+                let snapshot = Arc::new(LockedBytes::new(self.content.as_bytes().to_vec()));
+                self.search_snapshot = Some((revision, snapshot.clone()));
+                snapshot
+            }
+        };
+        let query = LockedBytes::new(self.search.as_bytes().to_vec());
+        let request = SearchJumpRequest {
+            cursor_char: self.editor_search_cursor(ctx, direction),
+            direction,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let outcome = {
+                let snapshot_text =
+                    std::str::from_utf8(snapshot.as_ref().as_ref()).unwrap_or_default();
+                let query_text = std::str::from_utf8(query.as_ref()).unwrap_or_default();
+                search_text_cancellable(snapshot_text, query_text, Some(request), || {
+                    worker_cancel.load(Ordering::Acquire)
+                })
+            };
+            drop(query);
+            drop(snapshot);
+            if !worker_cancel.load(Ordering::Acquire) {
+                let _ = sender.send(SearchResult {
+                    revision,
+                    fingerprint: query_fingerprint,
+                    outcome,
+                });
+            }
+        });
+        self.search_jump_job = Some(SearchJob {
+            receiver,
+            revision,
+            fingerprint: query_fingerprint,
+            cancel,
+            handle: Some(handle),
+        });
+        self.pending_search_target = None;
+        ctx.request_repaint_after(Duration::from_millis(40));
+    }
+
+    fn poll_search_jump(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.search_jump_job else {
+            return;
+        };
+        let query_fingerprint: [u8; 32] = Blake2s256::digest(self.search.as_bytes()).into();
+        if job.revision != self.content_revision
+            || job.fingerprint != query_fingerprint
+            || self.search.is_empty()
+        {
+            self.search_jump_job = None;
+            return;
+        }
+        match job.receiver.try_recv() {
+            Ok(result) => {
+                self.search_jump_job = None;
+                let Some(outcome) = result.outcome else {
+                    return;
+                };
+                self.search_cache = Some((result.revision, result.fingerprint, outcome.count));
+                if let Some(target) = outcome.target {
+                    self.pending_search_target = Some(target);
+                    self.status = Some(StatusMessage::info(format!(
+                        "已跳转到第 {} 处匹配（共 {} 处）",
+                        target.ordinal, outcome.count
+                    )));
+                    ctx.request_repaint();
+                } else {
+                    self.pending_search_target = None;
+                    self.status = Some(StatusMessage::error("没有可跳转的匹配"));
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.search_jump_job = None;
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Editor || self.busy.is_some() || self.rollback_warning.is_some() {
+        if self.screen != Screen::Editor
+            || self.busy.is_some()
+            || self.rollback_warning.is_some()
+            || self.recovery_conflict
+        {
             return;
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
@@ -1289,7 +1580,11 @@ impl CipherKeepApp {
             .map(|since| now.saturating_sub(since))
             .unwrap_or_default();
         if idle_elapsed >= IDLE_LOCK_TIMEOUT || focus_elapsed >= FOCUS_LOCK_TIMEOUT {
-            if self.dirty {
+            if self.rollback_warning.is_some() || self.recovery_conflict {
+                self.lock_preserving_recovery(
+                    "版本告警阻止自动保存，密码本已安全锁定；未保存修改已保留，重新解锁后可恢复",
+                );
+            } else if self.dirty {
                 self.status = Some(StatusMessage::info(
                     "窗口空闲或失去焦点，正在保存并自动锁定",
                 ));
@@ -1319,11 +1614,29 @@ impl CipherKeepApp {
         {
             return;
         }
+        self.request_close(false);
+    }
+
+    fn request_close(&mut self, from_signal: bool) {
+        if from_signal {
+            self.signal_shutdown = true;
+        }
         if self.recovery_content.is_some() {
             self.recovery_discard_confirm = true;
-            self.status = Some(StatusMessage::error(
-                "自动锁定前未能保存的内容仍保留在内存中；请先解锁恢复并保存，或继续编辑后再退出",
-            ));
+            self.status = Some(StatusMessage::error(if from_signal {
+                "退出信号到达，但自动恢复草稿仍保留在内存中；请明确保留或放弃后再退出"
+            } else {
+                "自动锁定前未能保存的内容仍保留在内存中；请先解锁恢复并保存，或继续编辑后再退出"
+            }));
+            return;
+        }
+        if self.recovery_conflict {
+            self.close_failure_dialog = true;
+            self.status = Some(StatusMessage::error(if from_signal {
+                "退出信号到达，但恢复草稿存在版本冲突；请明确处理后再退出"
+            } else {
+                "恢复草稿基于旧版本，无法安全自动保存；请明确处理冲突后再退出"
+            }));
             return;
         }
         if self.screen == Screen::Editor {
@@ -1344,15 +1657,7 @@ impl CipherKeepApp {
 
     fn handle_shutdown_signal(&mut self, ctx: &egui::Context) {
         if signals::shutdown_requested() && !self.signal_shutdown {
-            self.signal_shutdown = true;
-            if self.screen == Screen::Editor && self.dirty {
-                self.close_after_save = true;
-                if self.busy.is_none() {
-                    self.save(None);
-                }
-            } else {
-                self.allow_close = true;
-            }
+            self.request_close(true);
         }
         if signals::supported() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1361,6 +1666,7 @@ impl CipherKeepApp {
 
     fn run_lifecycle(&mut self, ctx: &egui::Context) {
         self.poll_job(ctx);
+        self.poll_search_jump(ctx);
         self.handle_close_request(ctx);
         self.handle_shutdown_signal(ctx);
         self.refresh_unlock_cooldown(ctx);
@@ -1368,6 +1674,7 @@ impl CipherKeepApp {
         self.content.ensure_locked();
         self.password_input.ensure_locked();
         self.confirmation_input.ensure_locked();
+        self.search.ensure_locked();
         if let Some(recovery) = &mut self.recovery_content {
             recovery.ensure_locked();
         }
@@ -1387,8 +1694,13 @@ impl CipherKeepApp {
         self.search_cache = None;
         self.search_snapshot = None;
         self.search_job = None;
+        self.search_jump_job = None;
+        self.pending_search_target = None;
         self.search_debounce_since = None;
         self.clear_content_history();
+        self.recovery_path = None;
+        self.recovery_base_version = None;
+        self.recovery_conflict = false;
         reset_text_edit_state(ctx, CONTENT_EDITOR_ID, 0);
         reset_text_edit_state(ctx, SEARCH_FIELD_ID, 0);
     }
@@ -1408,7 +1720,7 @@ impl CipherKeepApp {
                         .show(ui, |ui| {
                             ui.set_width(520.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("CIPHERKEEP").size(12.0).color(ACCENT));
+                                ui.label(RichText::new("LATCHBOOK").size(12.0).color(ACCENT));
                                 ui.add_space(4.0);
                                 ui.heading(RichText::new("密码本").size(32.0).strong());
                                 ui.label(
@@ -1430,7 +1742,7 @@ impl CipherKeepApp {
                                     .color(MUTED),
                             );
                             ui.label(
-                                RichText::new("固定保存在用户主目录的 .password 文件夹")
+                                RichText::new("固定保存在用户主目录的 .latchbook 文件夹")
                                     .small()
                                     .color(MUTED),
                             );
@@ -1598,7 +1910,7 @@ impl CipherKeepApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("CipherKeep {}", env!("CARGO_PKG_VERSION")))
+                        RichText::new(format!("Latchbook {}", env!("CARGO_PKG_VERSION")))
                             .small()
                             .color(MUTED),
                     );
@@ -1609,12 +1921,11 @@ impl CipherKeepApp {
     }
 
     fn render_editor(&mut self, root_ui: &mut egui::Ui) {
-        let editor_enabled = self.busy.is_none() && self.rollback_warning.is_none();
-        let mut save_clicked = false;
+        let editor_enabled =
+            self.busy.is_none() && self.rollback_warning.is_none() && !self.recovery_conflict;
         let mut lock_clicked = false;
-        let mut template_clicked = false;
 
-        egui::Panel::top("cipherkeep_toolbar")
+        egui::Panel::top("latchbook_toolbar")
             .exact_size(68.0)
             .frame(
                 egui::Frame::default()
@@ -1645,39 +1956,12 @@ impl CipherKeepApp {
                         {
                             lock_clicked = true;
                         }
-                        if ui
-                            .add_enabled(
-                                editor_enabled,
-                                egui::Button::new(
-                                    RichText::new(if self.busy.is_some() {
-                                        "保存中…"
-                                    } else {
-                                        "保存"
-                                    })
-                                    .color(if self.dirty {
-                                        egui::Color32::BLACK
-                                    } else {
-                                        egui::Color32::DARK_GRAY
-                                    }),
-                                )
-                                .fill(ACCENT_DARK),
-                            )
-                            .clicked()
-                        {
-                            save_clicked = true;
-                        }
-                        if ui
-                            .add_enabled(editor_enabled, egui::Button::new("插入模板"))
-                            .clicked()
-                        {
-                            template_clicked = true;
-                        }
                         ui.add_space(4.0);
                     });
                 });
             });
 
-        egui::Panel::top("cipherkeep_clipboard_boundary")
+        egui::Panel::top("latchbook_storage_notice")
             .exact_size(42.0)
             .frame(
                 egui::Frame::default()
@@ -1689,7 +1973,7 @@ impl CipherKeepApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "密码本解密后，复制、粘贴及剪贴板内容的保存与安全由用户和操作系统负责，与本程序无关。",
+                            "注意：当前版本使用新的密码本路径，不再兼容或读取旧版密码本文件。",
                         )
                         .small()
                         .color(ACCENT),
@@ -1698,7 +1982,7 @@ impl CipherKeepApp {
                 );
             });
 
-        egui::Panel::bottom("cipherkeep_status")
+        egui::Panel::bottom("latchbook_status")
             .exact_size(30.0)
             .frame(
                 egui::Frame::default()
@@ -1717,7 +2001,9 @@ impl CipherKeepApp {
                         ui.colored_label(color, &status.text);
                     } else {
                         ui.label(
-                            RichText::new("Ctrl+S 保存 · Ctrl+L 锁定 · 5 分钟无操作自动锁定")
+                            RichText::new(
+                                "Ctrl+S 保存 · 关闭窗口自动保存 · Ctrl+L 锁定 · 5 分钟无操作自动锁定",
+                            )
                                 .small()
                                 .color(MUTED),
                         );
@@ -1748,7 +2034,7 @@ impl CipherKeepApp {
                         egui::TextEdit::singleline(&mut search_buffer)
                             .id(egui::Id::unique(SEARCH_FIELD_ID))
                             .char_limit(usize::MAX)
-                            .hint_text("输入关键词，实时统计匹配数量")
+                            .hint_text("输入关键词，按 Enter 跳转，Shift+Enter 反向")
                             .desired_width((ui.available_width() - 150.0).max(180.0)),
                     );
                     let search_truncated = search_buffer.truncated;
@@ -1760,6 +2046,7 @@ impl CipherKeepApp {
                                 Some(StatusMessage::error("搜索词不能超过 4096 字节"));
                         }
                         self.invalidate_search_query();
+                        self.search.ensure_locked();
                     }
                     if !self.search.is_empty()
                         && ui
@@ -1768,12 +2055,17 @@ impl CipherKeepApp {
                     {
                         self.search.wipe();
                         self.invalidate_search_query();
+                        self.search.ensure_locked();
                     }
                     if !self.search.is_empty() {
                         match self.search_match_count(ui.ctx()) {
                             Some(matches) => {
                                 ui.label(
-                                    RichText::new(format!("{matches} 处匹配"))
+                                    RichText::new(if matches == 0 {
+                                        "0 处匹配".to_owned()
+                                    } else {
+                                        format!("{matches} 处匹配 · Enter 跳转")
+                                    })
                                         .small()
                                         .color(if matches == 0 { MUTED } else { ACCENT }),
                                 );
@@ -1783,6 +2075,18 @@ impl CipherKeepApp {
                                 ui.label(RichText::new("正在后台统计").small().color(MUTED));
                             }
                         }
+                    }
+                    if editor_enabled
+                        && !self.search.is_empty()
+                        && search_response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        let direction = if ui.input(|input| input.modifiers.shift) {
+                            SearchDirection::Backward
+                        } else {
+                            SearchDirection::Forward
+                        };
+                        self.request_search_jump(ui.ctx(), direction);
                     }
                 });
                 ui.add_space(10.0);
@@ -1797,15 +2101,15 @@ impl CipherKeepApp {
                             .id_salt("password_editor_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let (response, content_truncated) = {
+                                let (mut edit_output, content_truncated) = ui
+                                    .add_enabled_ui(editor_enabled, |ui| {
                                     let mut content_buffer =
                                         ByteLimitedText::with_undo_history(
                                             &mut self.content,
                                             MAX_EDITOR_CONTENT_BYTES,
                                             &mut self.content_undo,
                                         );
-                                    let response = ui.add_enabled(
-                                        editor_enabled,
+                                    let output =
                                         egui::TextEdit::multiline(&mut content_buffer)
                                             .id(egui::Id::unique(CONTENT_EDITOR_ID))
                                             .char_limit(usize::MAX)
@@ -1814,11 +2118,37 @@ impl CipherKeepApp {
                                             .desired_width(f32::INFINITY)
                                             .hint_text(
                                                 "网站: example.com\n账号: name@example.com\n密码: ••••••••\n备注:",
-                                            ),
-                                    );
-                                    (response, content_buffer.truncated)
-                                };
-                                if response.changed() || content_truncated {
+                                            )
+                                            .show(ui);
+                                    (output, content_buffer.truncated)
+                                })
+                                    .inner;
+                                if editor_enabled {
+                                    if let Some(target) = self.pending_search_target.take() {
+                                        let range = egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(target.range.start),
+                                            egui::text::CCursor::new(target.range.end),
+                                        );
+                                        let cursor_rect = edit_output.galley.pos_from_cursor(
+                                            egui::text::CCursor::new(target.range.start),
+                                        );
+                                        let galley_offset = edit_output.galley_pos.to_vec2()
+                                            - egui::vec2(edit_output.galley.rect.left(), 0.0);
+                                        edit_output.state.cursor.set_char_range(Some(range));
+                                        edit_output
+                                            .state
+                                            .store(ui.ctx(), edit_output.response.id);
+                                        edit_output.response.request_focus();
+                                        ui.scroll_to_rect(
+                                            cursor_rect
+                                                .translate(galley_offset)
+                                                .expand(6.0),
+                                            Some(egui::Align::Center),
+                                        );
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                                if edit_output.response.changed() || content_truncated {
                                     clear_locked_history(&mut self.content_redo);
                                     let too_large = content_truncated
                                         || truncate_utf8_to_bytes(
@@ -1841,14 +2171,8 @@ impl CipherKeepApp {
                     });
             });
 
-        if save_clicked {
-            self.save(None);
-        }
         if lock_clicked {
             self.request_action(PendingAction::Lock);
-        }
-        if template_clicked {
-            self.insert_template();
         }
     }
 
@@ -1858,7 +2182,7 @@ impl CipherKeepApp {
         };
         let mut choice = None;
         egui::Window::new("有未保存的修改")
-            .id(egui::Id::unique("cipherkeep_unsaved_dialog"))
+            .id(egui::Id::unique("latchbook_unsaved_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1899,7 +2223,7 @@ impl CipherKeepApp {
         }
         let mut choice = None;
         egui::Window::new("窗口未自动关闭")
-            .id(egui::Id::unique("cipherkeep_close_failure_dialog"))
+            .id(egui::Id::unique("latchbook_close_failure_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1938,7 +2262,10 @@ impl CipherKeepApp {
                 self.close_failure_dialog = false;
                 self.allow_close = true;
             }
-            Some(0) => self.close_failure_dialog = false,
+            Some(0) => {
+                self.close_failure_dialog = false;
+                self.signal_shutdown = false;
+            }
             _ => {}
         }
     }
@@ -1949,7 +2276,7 @@ impl CipherKeepApp {
         };
         let mut choice = None;
         egui::Window::new("操作未能完成")
-            .id(egui::Id::unique("cipherkeep_failed_action_dialog"))
+            .id(egui::Id::unique("latchbook_failed_action_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1991,9 +2318,14 @@ impl CipherKeepApp {
         let Some(warning) = self.rollback_warning.clone() else {
             return;
         };
+        let controls_enabled = self.busy.is_none();
+        let acknowledging = self
+            .busy
+            .as_ref()
+            .is_some_and(|job| job.kind == JobKind::AcknowledgeVersion);
         let mut choice = 0_u8;
         egui::Window::new("密码本版本需要确认")
-            .id(egui::Id::unique("cipherkeep_rollback_warning_dialog"))
+            .id(egui::Id::unique("latchbook_rollback_warning_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2007,51 +2339,43 @@ impl CipherKeepApp {
                     )
                     .color(MUTED),
                 );
+                if acknowledging {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("正在后台确认当前版本").color(MUTED));
+                    });
+                }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new("接受当前版本并继续").fill(ACCENT_DARK))
+                        .add_enabled(
+                            controls_enabled,
+                            egui::Button::new("接受当前版本并继续").fill(ACCENT_DARK),
+                        )
                         .clicked()
                     {
                         choice = 1;
                     }
-                    if ui.button("锁定密码本").clicked() {
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("锁定密码本"))
+                        .clicked()
+                    {
                         choice = 2;
                     }
                 });
             });
 
         match choice {
-            1 => {
-                let accepted = match (&self.path, &self.file_version) {
-                    (Some(path), Some(version)) => {
-                        vault::acknowledge_current_version(path, version)
-                            .map_err(|error| format!("{error:#}"))
-                    }
-                    _ => Err("当前密码本版本信息不可用".to_owned()),
-                };
-                match accepted {
-                    Ok(update) => {
-                        self.rollback_warning = None;
-                        self.status = Some(if let Some(warning) = update.warning {
-                            StatusMessage::error(format!(
-                                "已接受当前密码本版本，但版本记录持久化状态不确定: {warning}"
-                            ))
-                        } else {
-                            StatusMessage::info(format!(
-                                "已接受当前密码本版本，本地版本代数更新为 {}",
-                                update.generation
-                            ))
-                        });
-                    }
-                    Err(error) => {
-                        self.status =
-                            Some(StatusMessage::error(format!("无法更新版本记录: {error}")));
-                    }
-                }
-            }
+            1 => self.acknowledge_version(),
             2 => {
-                self.lock_current();
+                if self.screen == Screen::Editor && (self.dirty || self.recovery_conflict) {
+                    self.lock_preserving_recovery(
+                        "未接受版本异常，密码本已锁定；未保存修改已保留，重新解锁后可恢复",
+                    );
+                } else {
+                    self.lock_current();
+                }
                 self.status = Some(StatusMessage::info(
                     "未接受版本异常，密码本已锁定；请检查备份和当前文件来源",
                 ));
@@ -2067,7 +2391,7 @@ impl CipherKeepApp {
         let mut discard_and_exit = false;
         let mut keep = false;
         egui::Window::new("放弃未保存的恢复内容？")
-            .id(egui::Id::unique("cipherkeep_recovery_discard_dialog"))
+            .id(egui::Id::unique("latchbook_recovery_discard_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2099,11 +2423,16 @@ impl CipherKeepApp {
 
         if keep {
             self.recovery_discard_confirm = false;
+            self.signal_shutdown = false;
         } else if discard_and_exit {
             if let Some(mut recovery) = self.recovery_content.take() {
                 recovery.wipe();
             }
+            self.recovery_path = None;
+            self.recovery_base_version = None;
+            self.recovery_conflict = false;
             self.recovery_discard_confirm = false;
+            self.signal_shutdown = false;
             self.status = Some(StatusMessage::info("已明确放弃未保存的恢复内容"));
             self.allow_close = true;
         }
@@ -2122,7 +2451,7 @@ impl CipherKeepApp {
     }
 }
 
-impl eframe::App for CipherKeepApp {
+impl eframe::App for LatchbookApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.run_lifecycle(ctx);
     }
@@ -2144,13 +2473,14 @@ impl eframe::App for CipherKeepApp {
         self.content.ensure_locked();
         self.password_input.ensure_locked();
         self.confirmation_input.ensure_locked();
+        self.search.ensure_locked();
         if let Some(recovery) = &mut self.recovery_content {
             recovery.ensure_locked();
         }
     }
 }
 
-impl Drop for CipherKeepApp {
+impl Drop for LatchbookApp {
     fn drop(&mut self) {
         self.content.wipe();
         if let Some(mut recovery) = self.recovery_content.take() {
@@ -2224,43 +2554,45 @@ fn version_record_warning(
 
 #[cfg(test)]
 fn count_matches(content: &str, query: &str) -> usize {
-    count_matches_cancellable(content, query, || false).unwrap_or(0)
+    search_text_cancellable(content, query, None, || false)
+        .map(|outcome| outcome.count)
+        .unwrap_or(0)
 }
 
-fn count_matches_cancellable(
+fn search_text_cancellable(
     content: &str,
     query: &str,
+    jump: Option<SearchJumpRequest>,
     is_cancelled: impl Fn() -> bool,
-) -> Option<usize> {
+) -> Option<SearchOutcome> {
     if query.is_empty() {
-        return Some(0);
+        return Some(SearchOutcome {
+            count: 0,
+            target: None,
+        });
     }
     if is_cancelled() {
         return None;
     }
-    if content.is_ascii() {
-        if !query.is_ascii() {
-            return Some(0);
-        }
-        let haystack = content.as_bytes();
-        let needle = query.as_bytes();
-        let mut count = 0;
-        let mut offset = 0;
-        while offset <= haystack.len() {
-            if is_cancelled() {
-                return None;
-            }
-            let Some(relative) = haystack[offset..]
-                .windows(needle.len())
-                .position(|candidate| candidate.eq_ignore_ascii_case(needle))
-            else {
-                break;
-            };
-            count += 1;
-            offset += relative + needle.len();
-        }
-        return Some(count);
+    let ascii = content.is_ascii();
+    if ascii && !query.is_ascii() {
+        return Some(SearchOutcome {
+            count: 0,
+            target: None,
+        });
     }
+    let direction = jump.map(|request| request.direction);
+    if ascii {
+        let cursor_byte = jump.map(|request| request.cursor_char.min(content.len()));
+        return search_ascii_text(
+            content.as_bytes(),
+            query.as_bytes(),
+            cursor_byte,
+            direction,
+            &is_cancelled,
+        );
+    }
+
     let lowered_content = LockedBytes::new(content.to_lowercase().into_bytes());
     let lowered_query = LockedBytes::new(query.to_lowercase().into_bytes());
     if is_cancelled() {
@@ -2268,8 +2600,28 @@ fn count_matches_cancellable(
     }
     let needle = std::str::from_utf8(lowered_query.as_ref()).unwrap_or_default();
     let haystack = std::str::from_utf8(lowered_content.as_ref()).unwrap_or_default();
+    if needle.is_empty() {
+        return Some(SearchOutcome {
+            count: 0,
+            target: None,
+        });
+    }
+
+    let cursor_byte = match jump {
+        Some(request) => Some(lowered_byte_offset_for_original_char(
+            content,
+            request.cursor_char,
+            &is_cancelled,
+        )?),
+        None => None,
+    };
+
     let mut count = 0;
     let mut offset = 0;
+    let mut first = None;
+    let mut last = None;
+    let mut forward = None;
+    let mut backward = None;
     while offset <= haystack.len() {
         if is_cancelled() {
             return None;
@@ -2277,118 +2629,171 @@ fn count_matches_cancellable(
         let Some(relative) = haystack[offset..].find(needle) else {
             break;
         };
+        let start = offset + relative;
+        let end = start + needle.len();
         count += 1;
-        offset += relative + needle.len();
+        let candidate = (start, end, count);
+        first.get_or_insert(candidate);
+        last = Some(candidate);
+        if let (Some(cursor_byte), Some(direction)) = (cursor_byte, direction) {
+            match direction {
+                SearchDirection::Forward if start >= cursor_byte && forward.is_none() => {
+                    forward = Some(candidate);
+                }
+                SearchDirection::Backward if end <= cursor_byte => {
+                    backward = Some(candidate);
+                }
+                _ => {}
+            }
+        }
+        // Advance past the whole match so counts and navigation are non-overlapping.
+        offset = end;
     }
-    Some(count)
+
+    let chosen = match (direction, cursor_byte) {
+        (Some(SearchDirection::Forward), Some(_)) => forward.or(first),
+        (Some(SearchDirection::Backward), Some(_)) => backward.or(last),
+        _ => None,
+    };
+    let target = if let Some((start, end, ordinal)) = chosen {
+        let range = original_char_range_for_lowered_bytes(content, start, end, &is_cancelled)?;
+        Some(SearchTarget { range, ordinal })
+    } else {
+        None
+    };
+
+    Some(SearchOutcome { count, target })
 }
 
-fn validate_master_password(password: &str) -> Result<(), String> {
-    let chars = Zeroizing::new(password.chars().collect::<Vec<_>>());
-    if chars.len() < MIN_MASTER_PASSWORD_CHARS {
-        return Err(format!("主密码至少需要 {MIN_MASTER_PASSWORD_CHARS} 个字符"));
+fn search_ascii_text(
+    content: &[u8],
+    query: &[u8],
+    cursor_byte: Option<usize>,
+    direction: Option<SearchDirection>,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<SearchOutcome> {
+    let pattern = LockedBytes::new(query.to_ascii_lowercase());
+    if pattern.as_ref().is_empty() {
+        return Some(SearchOutcome {
+            count: 0,
+            target: None,
+        });
     }
 
-    let normalized = Zeroizing::new(password.to_lowercase());
-    const COMMON_MARKERS: &[&str] = &[
-        "password",
-        "passw0rd",
-        "qwerty",
-        "123456",
-        "letmein",
-        "welcome",
-        "admin",
-        "iloveyou",
-        "cipherkeep",
-        "asdf",
-        "zxcv",
-        "qazwsx",
-        "密码",
-        "口令",
-    ];
-    if COMMON_MARKERS
-        .iter()
-        .any(|marker| normalized.contains(marker))
-    {
-        return Err("主密码包含常见弱口令片段，请改用不相关的多个词组成长口令".to_owned());
-    }
-    if chars.iter().all(|character| *character == chars[0]) {
-        return Err("主密码不能由同一个字符重复组成".to_owned());
-    }
-    if is_repeated_pattern(&chars) {
-        return Err("主密码不能由短模式简单重复组成".to_owned());
-    }
-    if has_long_sequential_run(&chars) {
-        return Err("主密码不能包含明显的连续升序或降序字符".to_owned());
+    let mut prefix = vec![0_usize; pattern.as_ref().len()];
+    let mut matched = 0_usize;
+    for index in 1..pattern.as_ref().len() {
+        if is_cancelled() {
+            return None;
+        }
+        while matched > 0 && pattern.as_ref()[index] != pattern.as_ref()[matched] {
+            matched = prefix[matched - 1];
+        }
+        if pattern.as_ref()[index] == pattern.as_ref()[matched] {
+            matched += 1;
+            prefix[index] = matched;
+        }
     }
 
-    let estimated_bits = estimated_password_entropy(&chars);
-    if estimated_bits < 50.0 {
-        return Err("主密码过短或过于简单，建议使用至少 4 个不相关词组成的长口令".to_owned());
+    let mut count = 0_usize;
+    let mut first = None;
+    let mut last = None;
+    let mut forward = None;
+    let mut backward = None;
+    let mut matched = 0_usize;
+    for (index, byte) in content.iter().enumerate() {
+        if index & 0xfff == 0 && is_cancelled() {
+            return None;
+        }
+        let byte = byte.to_ascii_lowercase();
+        while matched > 0 && byte != pattern.as_ref()[matched] {
+            matched = prefix[matched - 1];
+        }
+        if byte == pattern.as_ref()[matched] {
+            matched += 1;
+        }
+        if matched == pattern.as_ref().len() {
+            let end = index + 1;
+            let start = end - pattern.as_ref().len();
+            count += 1;
+            let candidate = (start, end, count);
+            first.get_or_insert(candidate);
+            last = Some(candidate);
+            if let (Some(cursor_byte), Some(direction)) = (cursor_byte, direction) {
+                match direction {
+                    SearchDirection::Forward if start >= cursor_byte && forward.is_none() => {
+                        forward = Some(candidate);
+                    }
+                    SearchDirection::Backward if end <= cursor_byte => {
+                        backward = Some(candidate);
+                    }
+                    _ => {}
+                }
+            }
+            matched = 0;
+        }
     }
-    Ok(())
+
+    let chosen = match (direction, cursor_byte) {
+        (Some(SearchDirection::Forward), Some(_)) => forward.or(first),
+        (Some(SearchDirection::Backward), Some(_)) => backward.or(last),
+        _ => None,
+    };
+    let target = chosen.map(|(start, end, ordinal)| SearchTarget {
+        range: SearchCharRange { start, end },
+        ordinal,
+    });
+    Some(SearchOutcome { count, target })
 }
 
-fn is_repeated_pattern(chars: &[char]) -> bool {
-    let max_period = (chars.len() / 2).min(8);
-    (1..=max_period).any(|period| {
-        chars
-            .iter()
-            .enumerate()
-            .all(|(index, character)| *character == chars[index % period])
+fn lowered_byte_offset_for_original_char(
+    content: &str,
+    cursor_char: usize,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<usize> {
+    let mut lowered_offset = 0;
+    for (index, character) in content.chars().enumerate() {
+        if index >= cursor_char {
+            return Some(lowered_offset);
+        }
+        lowered_offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if is_cancelled() {
+            return None;
+        }
+    }
+    Some(lowered_offset)
+}
+
+fn original_char_range_for_lowered_bytes(
+    content: &str,
+    lowered_start: usize,
+    lowered_end: usize,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<SearchCharRange> {
+    let mut lowered_offset = 0;
+    let mut start_char = None;
+    let mut end_char = None;
+    for (index, character) in content.chars().enumerate() {
+        let next_offset =
+            lowered_offset + character.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if start_char.is_none() && lowered_start >= lowered_offset && lowered_start < next_offset {
+            start_char = Some(index);
+        }
+        if end_char.is_none() && lowered_end > lowered_offset && lowered_end <= next_offset {
+            end_char = Some(index + 1);
+        }
+        if start_char.is_some() && end_char.is_some() {
+            break;
+        }
+        lowered_offset = next_offset;
+        if is_cancelled() {
+            return None;
+        }
+    }
+    Some(SearchCharRange {
+        start: start_char?,
+        end: end_char?,
     })
-}
-
-fn has_long_sequential_run(chars: &[char]) -> bool {
-    let mut ascending = 1_u32;
-    let mut descending = 1_u32;
-    for pair in chars.windows(2) {
-        if !pair[0].is_ascii_alphanumeric() || !pair[1].is_ascii_alphanumeric() {
-            ascending = 1;
-            descending = 1;
-            continue;
-        }
-        let difference = pair[1] as i32 - pair[0] as i32;
-        ascending = if difference == 1 { ascending + 1 } else { 1 };
-        descending = if difference == -1 { descending + 1 } else { 1 };
-        if ascending >= 8 || descending >= 8 {
-            return true;
-        }
-    }
-    false
-}
-
-fn estimated_password_entropy(chars: &[char]) -> f64 {
-    let mut lower = false;
-    let mut upper = false;
-    let mut digits = false;
-    let mut symbols = false;
-    let mut other = false;
-    for character in chars {
-        if character.is_ascii_lowercase() {
-            lower = true;
-        } else if character.is_ascii_uppercase() {
-            upper = true;
-        } else if character.is_ascii_digit() {
-            digits = true;
-        } else if character.is_ascii() {
-            symbols = true;
-        } else {
-            other = true;
-        }
-    }
-    let pool = usize::from(lower) * 26
-        + usize::from(upper) * 26
-        + usize::from(digits) * 10
-        + usize::from(symbols) * 33
-        + usize::from(other) * 128;
-    let unique = chars
-        .iter()
-        .enumerate()
-        .filter(|(index, character)| !chars[..*index].contains(character))
-        .count();
-    let diversity = (unique as f64 / (chars.len() as f64 * 0.5)).min(1.0);
-    (chars.len().max(1) as f64) * (pool.max(2) as f64).log2() * diversity
 }
 
 fn truncate_utf8_to_bytes(text: &mut String, maximum: usize) -> bool {
@@ -2402,7 +2807,27 @@ fn truncate_utf8_to_bytes(text: &mut String, maximum: usize) -> bool {
 }
 
 fn push_bounded_history(history: &mut Vec<LockedText>, snapshot: LockedText) {
-    if history.len() >= CONTENT_UNDO_DEPTH {
+    push_bounded_history_with_limit(history, snapshot, MAX_CONTENT_UNDO_BYTES);
+}
+
+fn push_bounded_history_with_limit(
+    history: &mut Vec<LockedText>,
+    mut snapshot: LockedText,
+    maximum_bytes: usize,
+) {
+    if snapshot.len() > maximum_bytes {
+        snapshot.wipe();
+        return;
+    }
+    while !history.is_empty()
+        && (history.len() >= CONTENT_UNDO_DEPTH
+            || history
+                .iter()
+                .map(|entry| entry.len())
+                .sum::<usize>()
+                .saturating_add(snapshot.len())
+                > maximum_bytes)
+    {
         let mut oldest = history.remove(0);
         oldest.wipe();
     }
@@ -2466,12 +2891,12 @@ fn configure_egui(ctx: &egui::Context) {
                 continue;
             };
             fonts.font_data.insert(
-                "cipherkeep_cjk".to_owned(),
+                "latchbook_cjk".to_owned(),
                 egui::FontData::from_owned(bytes).into(),
             );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 if let Some(fonts) = fonts.families.get_mut(&family) {
-                    fonts.insert(0, "cipherkeep_cjk".to_owned());
+                    fonts.insert(0, "latchbook_cjk".to_owned());
                 }
             }
             break;
@@ -2508,11 +2933,89 @@ fn configure_egui(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    struct TestDirectory(PathBuf);
+
+    #[cfg(unix)]
+    impl TestDirectory {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "latchbook-gui-test-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_app(path: Option<PathBuf>) -> LatchbookApp {
+        LatchbookApp {
+            ui_ctx: egui::Context::default(),
+            screen: Screen::Locked,
+            path,
+            password_input: LockedText::with_capacity(MAX_MASTER_PASSWORD_BYTES),
+            confirmation_input: LockedText::with_capacity(MAX_MASTER_PASSWORD_BYTES),
+            session_key: None,
+            file_version: None,
+            content: LockedText::new(String::new()),
+            content_undo: Vec::new(),
+            content_redo: Vec::new(),
+            recovery_content: None,
+            recovery_path: None,
+            recovery_base_version: None,
+            recovery_conflict: false,
+            recovery_discard_confirm: false,
+            dirty: false,
+            content_revision: 0,
+            search: LockedText::with_capacity(MAX_SEARCH_BYTES),
+            search_cache: None,
+            search_snapshot: None,
+            search_job: None,
+            search_jump_job: None,
+            pending_search_target: None,
+            search_debounce_since: None,
+            show_passwords: false,
+            status: None,
+            busy: None,
+            pending_action: None,
+            last_activity_boot: boot_time(),
+            focus_lost_since_boot: None,
+            allow_close: false,
+            close_after_save: false,
+            close_failure_dialog: false,
+            rollback_warning: None,
+            signal_shutdown: false,
+            failed_action: None,
+            unlock_failures: 0,
+            unlock_blocked_until: None,
+        }
+    }
+
     #[test]
     fn search_cache_counts_case_insensitively() {
         let content = "Alpha beta ALPHA";
         assert_eq!(count_matches(content, "alpha"), 2);
         assert_eq!(count_matches(content, ""), 0);
+    }
+
+    #[test]
+    fn ascii_search_is_non_overlapping() {
+        assert_eq!(count_matches("aaaa", "aa"), 2);
+        assert_eq!(count_matches("abababa", "aba"), 2);
     }
 
     #[test]
@@ -2555,6 +3058,26 @@ mod tests {
     }
 
     #[test]
+    fn content_undo_history_respects_the_total_byte_budget() {
+        let mut history = Vec::new();
+        push_bounded_history_with_limit(&mut history, LockedText::new("123456".to_owned()), 10);
+        push_bounded_history_with_limit(&mut history, LockedText::new("abcd".to_owned()), 10);
+        assert_eq!(history.len(), 2);
+
+        push_bounded_history_with_limit(&mut history, LockedText::new("xy".to_owned()), 10);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].as_str(), "abcd");
+        assert_eq!(history[1].as_str(), "xy");
+
+        push_bounded_history_with_limit(
+            &mut history,
+            LockedText::new("oversized!!".to_owned()),
+            10,
+        );
+        assert_eq!(history.len(), 2);
+    }
+
+    #[test]
     fn byte_limits_do_not_split_utf8_characters() {
         let mut text = "abc🔐".to_owned();
         assert!(truncate_utf8_to_bytes(&mut text, 5));
@@ -2578,13 +3101,101 @@ mod tests {
     #[test]
     fn search_count_can_abort_stale_work() {
         assert_eq!(
-            count_matches_cancellable("alpha ALPHA", "alpha", || true),
+            search_text_cancellable("alpha ALPHA", "alpha", None, || true),
             None
         );
         assert_eq!(
-            count_matches_cancellable("alpha ALPHA", "alpha", || false),
+            search_text_cancellable("alpha ALPHA", "alpha", None, || false)
+                .map(|outcome| outcome.count),
             Some(2)
         );
+    }
+
+    #[test]
+    fn dropping_a_search_job_waits_for_its_worker_to_release_sensitive_buffers() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        let (sender, receiver) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            while !worker_cancel.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            worker_finished.store(true, Ordering::Release);
+        });
+        let job = SearchJob {
+            receiver,
+            revision: 0,
+            fingerprint: [0_u8; 32],
+            cancel,
+            handle: Some(handle),
+        };
+
+        drop(job);
+
+        assert!(finished.load(Ordering::Acquire));
+        drop(sender);
+    }
+
+    #[test]
+    fn search_navigation_moves_and_wraps_in_both_directions() {
+        let content = "zero Alpha one alpha two ALPHA";
+        let jump = |cursor_char, direction| {
+            search_text_cancellable(
+                content,
+                "alpha",
+                Some(SearchJumpRequest {
+                    cursor_char,
+                    direction,
+                }),
+                || false,
+            )
+            .unwrap()
+            .target
+            .unwrap()
+        };
+
+        assert_eq!(
+            jump(0, SearchDirection::Forward).range,
+            SearchCharRange { start: 5, end: 10 }
+        );
+        assert_eq!(jump(10, SearchDirection::Forward).ordinal, 2);
+        assert_eq!(jump(15, SearchDirection::Backward).ordinal, 1);
+        assert_eq!(jump(5, SearchDirection::Backward).ordinal, 3);
+        assert_eq!(jump(30, SearchDirection::Forward).ordinal, 1);
+    }
+
+    #[test]
+    fn search_navigation_maps_unicode_matches_back_to_original_characters() {
+        let outcome = search_text_cancellable(
+            "密码Test 中文 test",
+            "TEST",
+            Some(SearchJumpRequest {
+                cursor_char: 0,
+                direction: SearchDirection::Forward,
+            }),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.target.unwrap().range,
+            SearchCharRange { start: 2, end: 6 }
+        );
+
+        let expanded = search_text_cancellable(
+            "İstanbul",
+            "i\u{307}stanbul",
+            Some(SearchJumpRequest {
+                cursor_char: 0,
+                direction: SearchDirection::Forward,
+            }),
+            || false,
+        )
+        .unwrap()
+        .target
+        .unwrap();
+        assert_eq!(expanded.range, SearchCharRange { start: 0, end: 8 });
     }
 
     #[test]
@@ -2646,6 +3257,45 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn acknowledged_version_clears_warning_and_recovery_conflict() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("book.pmb");
+        let password = b"amber-orbit-cobalt-meadow";
+        let (_, file_version) = vault::create_password_book(&path, password).unwrap();
+        let mut app = test_app(Some(path.clone()));
+        app.file_version = Some(file_version.clone());
+        app.rollback_warning = Some("version warning".to_owned());
+        app.recovery_conflict = true;
+        app.recovery_path = Some(path.clone());
+        app.recovery_base_version = Some(file_version.clone());
+        app.dirty = true;
+
+        app.handle_job_message(
+            JobMessage::VersionAcknowledged {
+                path,
+                file_version,
+                result: Ok(vault::VersionRecordUpdate {
+                    generation: 3,
+                    warning: None,
+                }),
+            },
+            None,
+            Some(JobKind::AcknowledgeVersion),
+        );
+
+        assert!(app.rollback_warning.is_none());
+        assert!(!app.recovery_conflict);
+        assert!(app.recovery_path.is_none());
+        assert!(app.recovery_base_version.is_none());
+        assert!(app.dirty);
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("代数更新为 3")));
+    }
+
     #[test]
     fn persistence_warning_survives_save_and_lock() {
         let status = status_after_lock(StatusMessage::error("durability uncertain"));
@@ -2657,10 +3307,115 @@ mod tests {
 
     #[test]
     fn rejects_obvious_weak_master_passwords() {
-        assert!(validate_master_password("correct horse battery staple").is_ok());
-        assert!(validate_master_password("aaaaaaaaaaaa").is_err());
-        assert!(validate_master_password("123456789012").is_err());
-        assert!(validate_master_password("abcdefghijkl").is_err());
-        assert!(validate_master_password("password-12345").is_err());
+        assert!(vault::validate_master_password("correct horse battery staple").is_ok());
+        assert!(vault::validate_master_password("aaaaaaaaaaaa").is_err());
+        assert!(vault::validate_master_password("123456789012").is_err());
+        assert!(vault::validate_master_password("abcdefghijkl").is_err());
+        assert!(vault::validate_master_password("password-12345").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_based_on_an_old_version_cannot_overwrite_current_content() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("book.pmb");
+        let password = b"amber-orbit-cobalt-meadow";
+        let (session, old_version) = vault::create_password_book(&path, password).unwrap();
+        vault::save_password_book(&path, &session, "current disk content", &old_version).unwrap();
+        let (disk_content, latest_session, latest_version) =
+            vault::open_password_book(&path, password).unwrap();
+        assert_eq!(disk_content.as_str(), "current disk content");
+
+        let mut app = test_app(Some(path.clone()));
+        app.recovery_content = Some(LockedText::new("older unsaved draft".to_owned()));
+        app.recovery_path = Some(path.clone());
+        app.recovery_base_version = Some(old_version);
+
+        app.handle_job_message(
+            JobMessage::Unlocked {
+                content: disk_content,
+                session_key: latest_session,
+                file_version: latest_version.clone(),
+                path: path.clone(),
+                rollback_warning: None,
+            },
+            None,
+            Some(JobKind::Unlock),
+        );
+
+        assert!(matches!(app.screen, Screen::Editor));
+        assert!(app.dirty);
+        assert!(app.recovery_conflict);
+        assert_eq!(app.content.as_str(), "older unsaved draft");
+        assert!(app.rollback_warning.is_some());
+
+        app.rollback_warning = None;
+        app.save(None);
+        assert!(app.busy.is_none());
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("旧版本")));
+        let (reloaded_content, _, reloaded_version) =
+            vault::open_password_book(&path, password).unwrap();
+        assert_eq!(reloaded_content.as_str(), "current disk content");
+        assert_eq!(reloaded_version, latest_version);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_warning_still_triggers_automatic_lock_with_recovery() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("book.pmb");
+        let password = b"amber-orbit-cobalt-meadow";
+        let (_, file_version) = vault::create_password_book(&path, password).unwrap();
+
+        let mut app = test_app(Some(path));
+        app.screen = Screen::Editor;
+        app.file_version = Some(file_version.clone());
+        app.content = LockedText::new("unsaved draft".to_owned());
+        app.dirty = true;
+        app.rollback_warning = Some("version warning".to_owned());
+        app.last_activity_boot =
+            boot_time().saturating_sub(IDLE_LOCK_TIMEOUT + Duration::from_secs(1));
+
+        let ctx = egui::Context::default();
+        ctx.begin_pass(Default::default());
+        app.maybe_idle_lock(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+
+        assert!(matches!(app.screen, Screen::Locked));
+        assert!(!app.dirty);
+        assert_eq!(
+            app.recovery_content
+                .as_ref()
+                .map(|content| content.as_str()),
+            Some("unsaved draft")
+        );
+        assert_eq!(app.recovery_base_version, Some(file_version));
+        assert!(app.recovery_path.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_request_does_not_discard_the_only_recovery_copy() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("book.pmb");
+        let mut app = test_app(Some(path));
+        app.recovery_content = Some(LockedText::new("only recovery copy".to_owned()));
+
+        app.request_close(true);
+
+        assert!(!app.allow_close);
+        assert!(app.recovery_discard_confirm);
+        assert!(app.signal_shutdown);
+        assert!(app.recovery_content.is_some());
+        assert_eq!(
+            app.recovery_content
+                .as_ref()
+                .map(|content| content.as_str()),
+            Some("only recovery copy")
+        );
     }
 }

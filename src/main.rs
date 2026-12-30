@@ -11,16 +11,16 @@ fn main() -> eframe::Result {
     signals::install_shutdown_handlers();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CipherKeep")
+            .with_title("Latchbook")
             .with_inner_size([1080.0, 720.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "CipherKeep",
+        "Latchbook",
         options,
-        Box::new(|cc| Ok(Box::new(gui::CipherKeepApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(gui::LatchbookApp::new(cc)))),
     )
 }
 
