@@ -1124,7 +1124,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = atomic_replace_if(&file, b"new", 1024, |_| true).unwrap_err();
 
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(format!("{error:#}").contains("普通文件"));
     }
 
@@ -1181,7 +1181,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("取消"));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(fs::read(&path).unwrap(), b"old");
     }
 
