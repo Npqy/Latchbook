@@ -67,7 +67,8 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --all-targets --locked -- -D warnings
-          cargo test --all-targets --locked
+          set -o pipefail
+          cargo test --all-targets --locked 2>&1 | tee test-output.log
           cargo build --release --locked
 
       - name: Generate SBOM
