@@ -1732,23 +1732,7 @@ impl LatchbookApp {
                                         .size(14.0),
                                 );
                             });
-                            ui.add_space(24.0);
-                            ui.label(RichText::new("密码本文件").strong());
-                            let path_text = self
-                                .path
-                                .as_ref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "无法确定".to_owned());
-                            ui.label(
-                                RichText::new(path_text)
-                                    .font(egui::FontId::monospace(14.0))
-                                    .color(MUTED),
-                            );
-                            ui.label(
-                                RichText::new("固定保存在用户主目录的 .latchbook 文件夹")
-                                    .small()
-                                    .color(MUTED),
-                            );
+                            ui.add_space(18.0);
 
                             let target = self.current_target();
                             match &target {
@@ -1962,27 +1946,6 @@ impl LatchbookApp {
                         ui.add_space(4.0);
                     });
                 });
-            });
-
-        egui::Panel::top("latchbook_storage_notice")
-            .exact_size(42.0)
-            .frame(
-                egui::Frame::default()
-                    .fill(CARD)
-                    .inner_margin(egui::Margin::symmetric(18, 7))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
-            )
-            .show(root_ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "注意：当前版本使用新的密码本路径，不再兼容或读取旧版密码本文件。",
-                        )
-                        .small()
-                        .color(ACCENT),
-                    )
-                    .wrap(),
-                );
             });
 
         egui::Panel::bottom("latchbook_status")

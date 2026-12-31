@@ -1,6 +1,6 @@
 [package]
 name = "latchbook"
-version = "0.3.2"
+version = "0.3.6"
 edition = "2021"
 rust-version = "1.99"
 description = "Latchbook: a local, encrypted desktop password vault"

@@ -22,7 +22,7 @@ body:
     attributes:
       label: Latchbook 版本
       description: 请填写版本、提交哈希或 Release 标签。
-      placeholder: "例如 0.3.2 或提交哈希"
+      placeholder: "例如 0.3.6 或提交哈希"
     validations:
       required: true
 

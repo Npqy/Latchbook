@@ -2,6 +2,16 @@
 
 本文件记录 Latchbook 的重要用户可见变更和安全修复。版本遵循语义化版本规范。
 
+## [0.3.6] - 2026-12-31
+
+- 将项目版本更新为 `0.3.6`
+- 增加独立的 Android 构建，密码本保存在应用私有数据目录
+- Android 固定竖屏，并重新适配锁屏、工具栏、搜索和编辑区域
+- 主密码输入使用 Android 密码输入类型并禁用输入法个性化学习
+- 移除 Linux 和 Android 解锁界面的文件路径与目录说明
+- Android 测试包改用本机唯一密钥签名，所有 APK 明确设置 `debuggable=false`
+- 正式 Android 构建必须显式提供 release keystore
+
 ## [0.3.2] - 2026-12-30
 
 - 将项目版本更新为 `0.3.2`
@@ -70,6 +80,7 @@
 - 实现受限剪贴板子进程和定时条件清理
 - 增加 MIT 许可证、安全策略、长期支持说明和项目文档
 
+[0.3.6]: https://github.com/Npqy/latchbook/releases/tag/v0.3.6
 [0.3.2]: https://github.com/Npqy/latchbook/releases/tag/v0.3.2
 [0.2.1]: https://github.com/Npqy/latchbook/releases/tag/v0.2.1
 [0.1.4]: https://github.com/Npqy/latchbook/releases/tag/v0.1.4
